@@ -2,37 +2,64 @@
 
 ## System shape
 
-```
-On-prem NTFS file server
-        │
-        │ (1) crawl + capture ACLs                 [Phase 2: discovery]
-        ▼
-   MigrationFileStatus (Postgres) ── one row per (file, dest_cloud)
-        │
-        │ (2) Temporal: ApplyPermissionsForSubtree  [Phase 5: orchestration]
-        │      fans out to ApplyPermissionsForBatch
-        │      each file: 6 activities
-        ▼                                            [Phase 4: cloud adapters]
-   ┌─────────┬──────────┬──────────┐
-   │  AWS    │  Azure   │   GCP    │
-   │ FSx     │ Files    │Filestore │
-   │(verbatim│(verbatim │(NFSv4    │
-   │ NTFS)   │ NTFS)    │translate)│  [Phase 3: NTFS -> NFSv4 mapping]
-   └─────────┴──────────┴──────────┘
-        │
-        │ (3) diff_subtree: effective-access diff    [Phase 6: diffing]
-        ▼
-   EffectivePermissionDiff ──> sign_off_gate view ──> blocks/allows cutover
-        │
-        │ (4) CutoverWorkflow(scope, mode)            [Phase 7: cutover]
-        ▼
-   shadow_write (gated on lag stability) | hard_freeze (immediate)
-        │
-        ▼
-   Clients repointed to cloud destination
+```mermaid
+flowchart TD
+    NTFS["On-prem NTFS file server<br/>Windows ACLs"]
+
+    subgraph P2["Phase 2 — Discovery"]
+        Crawler["crawler.py<br/>walk_tree()"]
+    end
+
+    MFS[("migration_file_status<br/>one row per file × dest_cloud")]
+
+    subgraph P5["Phase 5 — Temporal Orchestration"]
+        direction LR
+        Parent["ApplyPermissionsForSubtree<br/>(parent, continue_as_new)"]
+        Child["ApplyPermissionsForBatch<br/>(child, 6 activities/file)"]
+        Parent -->|fan out batches| Child
+    end
+
+    subgraph P4["Phase 4 — Cloud Adapters"]
+        direction LR
+        AWS["AWS FSx<br/>verbatim NTFS"]
+        Azure["Azure Files<br/>verbatim NTFS"]
+        GCP["GCP Filestore<br/>NTFS→NFSv4 (Phase 3)"]
+    end
+
+    subgraph P6["Phase 6 — Effective-Permission Diffing"]
+        Diff[("effective_permission_diff")]
+        Gate{{"sign_off_gate view"}}
+        Diff --> Gate
+    end
+
+    subgraph P7["Phase 7 — Cutover"]
+        direction LR
+        Cutover["CutoverWorkflow(scope, mode)"]
+        Shadow["shadow_write<br/>(gated on lag stability)"]
+        Hard["hard_freeze<br/>(immediate)"]
+        Cutover --> Shadow
+        Cutover --> Hard
+    end
+
+    Clients(["Clients repointed"])
+
+    NTFS --> Crawler --> MFS --> Parent
+    Child --> AWS & Azure & GCP
+    AWS --> Diff
+    Azure --> Diff
+    GCP --> Diff
+    Gate -->|blocks or allows| Cutover
+    Shadow --> Clients
+    Hard --> Clients
+
+    Vault[("Vault<br/>scoped credentials")]
+    AlertMon["Alertmanager / Slack"]
+    Vault -.->|Phase 8: credential fetch, per cloud| Child
+    AlertMon -.->|Phase 9: extra_grant, stuck retry,<br/>auto-fallback, auth failure| Diff
+    AlertMon -.-> Cutover
 ```
 
-Cross-cutting: [[Security]] (Vault-scoped credentials, no secrets in Temporal history) and [[Monitoring and Alerting]] (Alertmanager/Slack, daily digest, dashboards) touch every phase above rather than sitting in the pipeline.
+Cross-cutting: [[Security]] (Vault-scoped credentials, no secrets in Temporal history) and [[Monitoring and Alerting]] (Alertmanager/Slack, daily digest, dashboards) touch every phase above rather than sitting in the pipeline — shown as dashed edges.
 
 ## Why Temporal (not Prefect, not a custom queue)
 
